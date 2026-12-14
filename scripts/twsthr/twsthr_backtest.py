@@ -344,6 +344,92 @@ def summarize_weekly(wdf: pd.DataFrame, periods_per_year: int = 52) -> dict:
             "avg_held": wdf["n_held"].mean(), "trades_per_year": wdf["buys"].sum() / years}
 
 
+# ---------------------------------------------------------------- 月頻動能（全站）
+
+def adjust_monthly(monthly: Dict[str, pd.DataFrame], thr: float = 0.005) -> tuple:
+    """用月表「漲跌」欄還原分割/除權息，回傳 (還原收盤, 還原開盤)。
+
+    漲跌 = 收盤 − 參考價；參考價 ≠ 前月收盤時，倍數 = 前月收盤 / 參考價，
+    把該月以前的價格除以倍數（總報酬口徑）。倍數不在 0.1~10 之間視為資料異常，不調整。
+    還原正確性需查證（例：6669 月表倍數 3.72，週表張數倍數 2.76）。
+    """
+    c, o, chg = monthly["close"], monthly["open"], monthly["change"]
+    factor = c.shift(1) / (c - chg)
+    factor = factor.where(((factor - 1).abs() > thr) & (factor > 0.1) & (factor < 10))
+    ac, ao = c.copy(), o.copy()
+    for code in c.columns:
+        for d, v in factor[code].dropna().items():
+            ac.loc[ac.index < d, code] /= v
+            ao.loc[ao.index < d, code] /= v
+    return ac, ao
+
+
+def size_proxy(monthly_close: pd.DataFrame, weekly_dir: Path) -> pd.DataFrame:
+    """市值代理 = 最早一筆集保總張數 × 當月（未還原）收盤。網站沒有更早的張數，屬近似。"""
+    lots = {}
+    for csv in weekly_dir.glob("*.csv"):
+        d = pd.read_csv(csv, usecols=["date", "total_lots"]).sort_values("date")
+        if not d.empty:
+            lots[csv.stem] = d["total_lots"].iloc[0]
+    return monthly_close.mul(pd.Series(lots).reindex(monthly_close.columns), axis=1)
+
+
+def tradable_mask(size: pd.DataFrame, drop_frac: float = 0.2) -> pd.DataFrame:
+    """每期排除市值代理最小的 drop_frac（流動性差、成本高）。"""
+    return size.ge(size.quantile(drop_frac, axis=1), axis=0) & size.notna()
+
+
+def momentum_12_1(adj_close: pd.DataFrame) -> pd.DataFrame:
+    """12-1 月動能：跳過最近 1 個月，看之前 11 個月的漲幅。"""
+    return adj_close.shift(1) / adj_close.shift(12) - 1
+
+
+def rank_decision(score: pd.Series, held: set, buy_frac: float = 0.1,
+                  keep_frac: float = 0.3) -> tuple:
+    """汰弱留強決策：持股仍在前 keep_frac 就留；前 buy_frac 的強者補進，目標檔數 = 前 buy_frac 的檔數。
+
+    回傳 (target, buys, sells)。score 只含可交易、有效的股票。
+    """
+    s = score.dropna()
+    if s.empty:
+        return set(), set(), set(held)
+    pct = s.rank(pct=True)
+    keep = {x for x in held if x in pct.index and pct[x] >= 1 - keep_frac}
+    k = max(1, int(round(len(s) * buy_frac)))
+    target = set(keep)
+    for x in pct[pct >= 1 - buy_frac].sort_values(ascending=False).index:
+        if len(target) >= max(k, len(keep)):
+            break
+        target.add(x)
+    return target, target - set(held), set(held) - target
+
+
+def backtest_monthly_rank(score: pd.DataFrame, adj_open: pd.DataFrame,
+                          tradable: pd.DataFrame, buy_frac: float = 0.1,
+                          keep_frac: float = 0.3, start: int = 13, min_names: int = 20,
+                          buy_cost: float = BUY_COST, sell_cost: float = SELL_COST) -> pd.DataFrame:
+    """月底以 score 決策、下月開盤成交、持有到再下月開盤。基準 = 同期可交易股等權重。"""
+    ret = adj_open.shift(-1) / adj_open - 1
+    held: set = set()
+    rows = []
+    for i in range(start, len(score.index) - 2):
+        s = score.iloc[i].where(tradable.iloc[i]).dropna()
+        s = s[ret.iloc[i + 1][s.index].notna()]
+        if len(s) < min_names:
+            continue
+        target, buys, sells = rank_decision(s, held, buy_frac, keep_frac)
+        rr = ret.iloc[i + 1]
+        n = max(len(target), 1)
+        rows.append({"date": score.index[i + 1], "n": len(target), "turn": len(buys) / n,
+                     "strategy": rr[list(target)].mean() - (len(buys) * buy_cost + len(sells) * sell_cost) / n,
+                     "benchmark": rr[s.index].mean(), "picks": ",".join(sorted(target))})
+        held = target
+    out = pd.DataFrame(rows)
+    if not out.empty:
+        out["excess"] = out["strategy"] - out["benchmark"]
+    return out
+
+
 # ---------------------------------------------------------------- 統計
 
 @dataclass

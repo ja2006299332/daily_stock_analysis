@@ -201,3 +201,36 @@ def test_parse_site_universe():
     uni = fetch.parse_site_universe(html)
     assert uni["code"].tolist() == ["1101", "2330"]
     assert uni.set_index("code").loc["2330", "category"] == "半導體"
+
+
+def test_rank_decision_keeps_strong_and_cuts_weak():
+    score = pd.Series({c: v for c, v in zip("ABCDEFGHIJ", range(10, 0, -1))})  # A 最強
+    # 持有 C（第 3 強，前 30% 內）與 J（最弱）
+    target, buys, sells = bt.rank_decision(score, {"C", "J"}, buy_frac=0.2, keep_frac=0.3)
+    assert "C" in target and "J" in sells
+    assert buys == {"A"} or buys == {"A", "B"}
+    assert len(target) == 2
+
+
+def test_adjust_monthly_restores_split():
+    idx = pd.date_range("2020-01-01", periods=4, freq="MS")
+    close = pd.DataFrame({"X": [100.0, 110.0, 27.5, 30.0]}, index=idx)
+    # 第 3 個月 1 股拆 4 股：參考價 = 110/4 = 27.5，漲跌 = 0
+    change = pd.DataFrame({"X": [0.0, 10.0, 0.0, 2.5]}, index=idx)
+    ac, ao = bt.adjust_monthly({"close": close, "open": close.copy(), "change": change})
+    assert ac["X"].tolist() == pytest.approx([25.0, 27.5, 27.5, 30.0])
+
+
+def test_monthly_rank_trades_at_next_open():
+    idx = pd.date_range("2020-01-01", periods=20, freq="MS")
+    codes = [f"S{i}" for i in range(25)]
+    opens = pd.DataFrame(100.0, index=idx, columns=codes)
+    opens["S0"] = [100.0 * 1.1 ** k for k in range(20)]     # 一路走強
+    score = opens.pct_change(3)
+    tradable = pd.DataFrame(True, index=idx, columns=codes)
+    w = bt.backtest_monthly_rank(score, opens, tradable, buy_frac=0.04, keep_frac=0.04,
+                                 start=3, buy_cost=0.0, sell_cost=0.0)
+    first = w.iloc[0]
+    assert first["picks"] == "S0"
+    assert first["strategy"] == pytest.approx(0.1)      # 下月開盤 → 再下月開盤
+    assert first["benchmark"] == pytest.approx(0.1 / 25)
