@@ -31,6 +31,7 @@ import requests
 logger = logging.getLogger("twsthr_fetch")
 
 BASE_URL = "https://norway.twsthr.info/StockHolders.aspx"
+RANK_URL = "https://norway.twsthr.info/StockHoldersTopWeek.aspx"   # 個股頁選單中的「類股排行(週)」
 USER_AGENT = "Mozilla/5.0 (research script)"
 
 # 網頁表頭（去空白後）→ 程式欄位名
@@ -141,10 +142,25 @@ def fetch_html(stock: str, session: requests.Session, retries: int = 3,
             return resp.text
         except requests.RequestException as exc:
             last_exc = exc
-            wait = 5 * attempt
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            wait = 60 * attempt if status in (429, 503) else 5 * attempt  # 對方忙碌時退避久一點
             logger.warning("%s 第 %d 次失敗: %s，%d 秒後重試", stock, attempt, exc, wait)
             time.sleep(wait)
     raise RuntimeError(f"{stock} 抓取失敗: {last_exc}")
+
+
+def parse_site_universe(html: str) -> pd.DataFrame:
+    """從「類股排行(週)」頁取出所有個股代號與類股名稱（僅 4 碼數字代號）。"""
+    pattern = re.compile(
+        r"StockHolders\.aspx\?STOCK=(\d{4})'[^>]*>(\d{4})([^<]*)</a></td>"
+        r"<td[^>]*><a href='\./StockHoldersTopWeek\.aspx\?CID=(\d+)'\s*>([^<]+)</a>",
+        re.IGNORECASE)
+    rows = {m.group(1): (m.group(3).strip(), m.group(4), m.group(5).strip())
+            for m in pattern.finditer(html)}
+    if not rows:
+        raise ValueError("類股排行頁找不到任何個股")
+    return pd.DataFrame([(c, n, cid, cat) for c, (n, cid, cat) in sorted(rows.items())],
+                        columns=["code", "name", "cid", "category"])
 
 
 def read_universe(path: Path) -> List[str]:
@@ -166,13 +182,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--monthly-out", type=Path, default=None,
                         help="另存月股價表（開高低收）的資料夾，例如 .tmp/twsthr/monthly")
     parser.add_argument("--refresh", action="store_true", help="忽略快取，重新抓取")
+    parser.add_argument("--universe-from-site", type=Path, default=None,
+                        help="先從網站「類股排行(週)」頁取得全部個股清單，存成此 CSV 並以它為抓取範圍")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     args.out.mkdir(parents=True, exist_ok=True)
-    codes = read_universe(args.universe)
     session = requests.Session()
     session.headers["User-Agent"] = USER_AGENT
+    if args.universe_from_site:
+        resp = session.get(RANK_URL, timeout=30)
+        resp.raise_for_status()
+        resp.encoding = resp.apparent_encoding or "utf-8"
+        uni = parse_site_universe(resp.text)
+        args.universe_from_site.parent.mkdir(parents=True, exist_ok=True)
+        uni.to_csv(args.universe_from_site, index=False)
+        codes = uni["code"].tolist()
+        logger.info("網站清單：%d 檔，%d 個類股", len(codes), uni["category"].nunique())
+        time.sleep(args.delay)
+    else:
+        codes = read_universe(args.universe)
 
     if args.monthly_out:
         args.monthly_out.mkdir(parents=True, exist_ok=True)

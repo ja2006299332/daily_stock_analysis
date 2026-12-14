@@ -189,3 +189,15 @@ def test_strength_exec_price_uses_next_open():
     first = wdf[wdf["n_held"] > 0].iloc[0]
     # 持有報酬以開盤價計：open[t+1]/open[t]-1 = 5%
     assert first["strategy"] == pytest.approx(0.05)
+
+
+def test_parse_site_universe():
+    row = ("<tr><td>742</td><td align='left'><a href='./StockHolders.aspx?STOCK={c}' "
+           "target='_Info'>{c}{n}</a></td><td align='right'>"
+           "<a href='./StockHoldersTopWeek.aspx?CID={cid}' >{cat}</a></td></tr>")
+    html = "<table>" + row.format(c="2330", n="台積電", cid="24", cat="半導體") \
+        + row.format(c="1101", n="台泥", cid="1", cat="水泥") \
+        + row.format(c="2330", n="台積電", cid="24", cat="半導體") + "</table>"
+    uni = fetch.parse_site_universe(html)
+    assert uni["code"].tolist() == ["1101", "2330"]
+    assert uni.set_index("code").loc["2330", "category"] == "半導體"
