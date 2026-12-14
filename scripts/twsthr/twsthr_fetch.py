@@ -94,6 +94,42 @@ def parse_weekly_table(html: str) -> pd.DataFrame:
     raise ValueError("找不到週資料主表（表頭含『資料日期』與『總股東人數』）")
 
 
+MONTHLY_MAP = {"資料月份": "month", "開盤價": "open", "收盤價": "close", "最高價": "high",
+               "最低價": "low", "漲跌": "change", "平均價": "avg"}
+MONTHLY_COLUMNS = list(MONTHLY_MAP.values())
+
+
+def parse_monthly_table(html: str) -> pd.DataFrame:
+    """解析月股價表（資料月份/開盤/收盤/最高/最低/漲跌/平均價）。找不到時丟出 ValueError。"""
+    try:
+        tables = pd.read_html(io.StringIO(html))
+    except ValueError as exc:
+        raise ValueError("頁面中找不到任何表格") from exc
+    for table in tables:
+        cells = table.astype(str).map(_norm)
+        header_rows = cells.index[cells.apply(
+            lambda r: "資料月份" in r.values and "開盤價" in r.values, axis=1)]
+        if len(header_rows) == 0:
+            continue
+        header = cells.loc[header_rows[0]]
+        col_index = {MONTHLY_MAP[name]: pos for pos, name in header.items() if name in MONTHLY_MAP}
+        missing = [c for c in MONTHLY_COLUMNS if c not in col_index]
+        if missing:
+            raise ValueError(f"月股價表缺少欄位: {missing}")
+        body = table.loc[header_rows[0] + 1:, [col_index[c] for c in MONTHLY_COLUMNS]]
+        body.columns = MONTHLY_COLUMNS
+        month = body["month"].astype(str)
+        body = body[month.str.fullmatch(r"\d{4}-\d{2}")].copy()
+        body["month"] = pd.to_datetime(body["month"], format="%Y-%m")
+        for col in MONTHLY_COLUMNS[1:]:
+            body[col] = pd.to_numeric(body[col].astype(str).str.replace(",", ""), errors="coerce")
+        body = body.dropna(subset=["open", "close"])
+        if body.empty:
+            raise ValueError("月股價表沒有任何有效資料列")
+        return body.sort_values("month").reset_index(drop=True)
+    raise ValueError("找不到月股價表（表頭含『資料月份』與『開盤價』）")
+
+
 def fetch_html(stock: str, session: requests.Session, retries: int = 3,
                timeout: float = 20.0) -> str:
     last_exc: Optional[Exception] = None
@@ -127,6 +163,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         default=Path(__file__).with_name("universe_50.txt"))
     parser.add_argument("--out", type=Path, default=Path(".tmp/twsthr/raw"))
     parser.add_argument("--delay", type=float, default=3.0, help="每檔之間的等待秒數")
+    parser.add_argument("--monthly-out", type=Path, default=None,
+                        help="另存月股價表（開高低收）的資料夾，例如 .tmp/twsthr/monthly")
     parser.add_argument("--refresh", action="store_true", help="忽略快取，重新抓取")
     args = parser.parse_args(argv)
 
@@ -136,21 +174,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     session = requests.Session()
     session.headers["User-Agent"] = USER_AGENT
 
+    if args.monthly_out:
+        args.monthly_out.mkdir(parents=True, exist_ok=True)
     failed = []
     for i, code in enumerate(codes, 1):
         out_file = args.out / f"{code}.csv"
-        if out_file.exists() and not args.refresh:
+        month_file = args.monthly_out / f"{code}.csv" if args.monthly_out else None
+        if (out_file.exists() and (month_file is None or month_file.exists())
+                and not args.refresh):
             logger.info("[%d/%d] %s 已有快取，略過", i, len(codes), code)
             continue
         try:
-            df = parse_weekly_table(fetch_html(code, session))
+            html = fetch_html(code, session)
+            df = parse_weekly_table(html)
+            mdf = parse_monthly_table(html) if month_file else None
         except (RuntimeError, ValueError) as exc:
             logger.error("[%d/%d] %s 失敗: %s", i, len(codes), code, exc)
             failed.append(code)
         else:
             df.to_csv(out_file, index=False)
-            logger.info("[%d/%d] %s %d 週 (%s ~ %s)", i, len(codes), code, len(df),
-                        df["date"].min().date(), df["date"].max().date())
+            msg = f"{len(df)} 週 ({df['date'].min().date()} ~ {df['date'].max().date()})"
+            if mdf is not None:
+                mdf.to_csv(month_file, index=False)
+                msg += f"，{len(mdf)} 個月 ({mdf['month'].min():%Y-%m} ~ {mdf['month'].max():%Y-%m})"
+            logger.info("[%d/%d] %s %s", i, len(codes), code, msg)
         time.sleep(args.delay)
 
     logger.info("完成：成功 %d，失敗 %d %s", len(codes) - len(failed), len(failed),

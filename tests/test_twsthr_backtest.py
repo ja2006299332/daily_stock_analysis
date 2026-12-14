@@ -166,3 +166,26 @@ def test_strength_ma_disabled_still_trades():
     p["close"]["A"] = pd.Series([100 * 1.02 ** k for k in range(20)], index=idx)
     wdf, _ = bt.backtest_strength(p, slots=1, ma=0, stop=1.0, buy_cost=0.0, sell_cost=0.0)
     assert (wdf["n_held"] > 0).any()
+
+
+def test_parse_monthly_table():
+    head = "".join(f"<td>{h}</td>" for h in ["資料月份", "開盤價", "收盤價", "最高價", "最低價", "漲跌", "平均價"])
+    rows = "".join(f"<tr><td></td>{''.join(f'<td>{v}</td>' for v in r)}</tr>" for r in [
+        ["2026-12", "2,270.00", "2,010.00", "2,350.00", "2,000.00", "-260.00", "2,186.11"],
+        ["2026-11", "2,310.00", "2,180.00", "2,395.00", "1,970.00", "-190.00", "2,213.00"]])
+    df = fetch.parse_monthly_table(f"<table><tr><td></td>{head}</tr>{rows}</table>")
+    assert df["month"].tolist() == [pd.Timestamp("2026-11-01"), pd.Timestamp("2026-12-01")]
+    assert df["open"].tolist() == [2310.0, 2270.0]
+
+
+def test_strength_exec_price_uses_next_open():
+    p = _panel(n_weeks=20)
+    idx = p["close"].index
+    p["close"]["A"] = pd.Series([100 * 1.05 ** k for k in range(20)], index=idx)
+    opens = p["close"] * 0 + 50.0
+    opens["A"] = p["close"]["A"].shift(1) * 1.01   # 開盤比前一期收盤高 1%
+    wdf, tdf = bt.backtest_strength(p, slots=1, lookback=2, ma=0, stop=1.0,
+                                    buy_cost=0.0, sell_cost=0.0, exec_price=opens)
+    first = wdf[wdf["n_held"] > 0].iloc[0]
+    # 持有報酬以開盤價計：open[t+1]/open[t]-1 = 5%
+    assert first["strategy"] == pytest.approx(0.05)

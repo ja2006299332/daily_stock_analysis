@@ -94,6 +94,18 @@ def clean_stock(df: pd.DataFrame, **kwargs) -> tuple:
     return df, flag, events
 
 
+def load_monthly_panel(data_dir: Path) -> Dict[str, pd.DataFrame]:
+    """讀取 twsthr_fetch.py --monthly-out 的月股價 CSV，回傳 {"open","close","high","low","change"}。"""
+    frames = {}
+    for csv in sorted(data_dir.glob("*.csv")):
+        frames[csv.stem] = (pd.read_csv(csv, parse_dates=["month"])
+                            .drop_duplicates("month").set_index("month"))
+    if not frames:
+        raise FileNotFoundError(f"{data_dir} 沒有任何月股價 CSV")
+    return {f: pd.DataFrame({c: d[f] for c, d in frames.items()}).sort_index()
+            for f in ("open", "close", "high", "low", "change")}
+
+
 def load_panel(data_dir: Path, adjust: bool = True,
                events_out: Optional[List[dict]] = None) -> Dict[str, pd.DataFrame]:
     """讀取所有 CSV，回傳 {欄位: 寬表(index=資料日, columns=代號)}，另含 "event" 旗標表。
@@ -238,7 +250,8 @@ SELL_COST = 0.001425 + 0.003
 def backtest_strength(panel: Dict[str, pd.DataFrame], slots: int = 5, lookback: int = 4,
                       buy_frac: float = 0.1, keep_frac: float = 0.4, ma: int = 8,
                       stop: float = 0.2, chip_confirm: bool = False,
-                      buy_cost: float = BUY_COST, sell_cost: float = SELL_COST) -> tuple:
+                      buy_cost: float = BUY_COST, sell_cost: float = SELL_COST,
+                      exec_price: Optional[pd.DataFrame] = None) -> tuple:
     """以股價強弱做汰弱留強，每週檢查一次。
 
     強弱 = 近 lookback 週漲幅的橫向排名百分位（1 = 最強）。
@@ -247,14 +260,18 @@ def backtest_strength(panel: Dict[str, pd.DataFrame], slots: int = 5, lookback: 
     - 留強：已持有者只要排名仍在前 keep_frac、在均線之上、且未從持有後高點回落 stop，就續抱。
     - 汰弱：任一條件不成立即賣出，空出的位置補進目前最強的候選股。
     - 部位：最多 slots 檔，每檔 1/slots 資金，沒補滿的部位放現金（報酬 0）。
-    時間：第 i 個資料日收盤後決策，第 i+1 個資料日收盤成交。
+    時間：第 i 個資料日收盤後決策，第 i+1 個資料日成交。
+    exec_price=None 時以第 i+1 期收盤價成交（週資料）；給定時（例如月資料的開盤價表）
+    以 exec_price 第 i+1 期價格成交，持有報酬也以 exec_price 計算。
 
     回傳 (每週績效 DataFrame, 交易明細 DataFrame)。
     """
     close = panel["close"]
     dates, codes = close.index, list(close.columns)
     c = close.to_numpy(dtype=float)
-    px = close.ffill().to_numpy(dtype=float)
+    ex_df = close if exec_price is None else exec_price.reindex_like(close)
+    e = ex_df.to_numpy(dtype=float)
+    px = ex_df.ffill().to_numpy(dtype=float)
     mom = close / close.shift(lookback) - 1
     rank = mom.rank(axis=1, pct=True).to_numpy(dtype=float)
     if ma > 1:
@@ -272,7 +289,7 @@ def backtest_strength(panel: Dict[str, pd.DataFrame], slots: int = 5, lookback: 
         for i in range(max(lookback, ma), n - 2):
             c_i, r_i, m_i = c[i], rank[i], ma_line[i]
             exe = i + 1
-            c_exe = c[exe]
+            c_exe = e[exe]
             sells, buys = [], []
             for j, pos in held.items():
                 if np.isnan(c_i[j]):
@@ -303,7 +320,7 @@ def backtest_strength(panel: Dict[str, pd.DataFrame], slots: int = 5, lookback: 
             wk = px[exe + 1] / px[exe] - 1
             gross = sum(wk[j] for j in held if not np.isnan(wk[j])) / slots
             cost = (len(buys) * buy_cost + len(sells) * sell_cost) / slots
-            valid = ~np.isnan(c[exe + 1]) & ~np.isnan(c_exe)
+            valid = ~np.isnan(e[exe + 1]) & ~np.isnan(c_exe)
             weeks.append({"date": dates[exe + 1], "strategy": gross - cost,
                           "benchmark": float(np.mean(wk[valid])) if valid.any() else float("nan"),
                           "n_held": len(held), "buys": len(buys), "sells": len(sells),
@@ -314,8 +331,9 @@ def backtest_strength(panel: Dict[str, pd.DataFrame], slots: int = 5, lookback: 
     return wdf, pd.DataFrame(trades)
 
 
-def summarize_weekly(wdf: pd.DataFrame) -> dict:
-    years = len(wdf) / 52
+def summarize_weekly(wdf: pd.DataFrame, periods_per_year: int = 52) -> dict:
+    """excess_4w：每 4 期的平均超額（週資料 ≈ 每月；月資料時為每 4 個月）。"""
+    years = len(wdf) / periods_per_year
     cum_s = (1 + wdf["strategy"]).prod() - 1
     cum_b = (1 + wdf["benchmark"]).prod() - 1
     s = summarize_excess(wdf["excess"])

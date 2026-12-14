@@ -17,6 +17,7 @@
 
 ```bash
 python scripts/twsthr/twsthr_fetch.py --out .tmp/twsthr/raw          # 加 --refresh 可重抓
+python scripts/twsthr/twsthr_fetch.py --out .tmp/twsthr/raw --monthly-out .tmp/twsthr/monthly  # 另存 2017 年起的月股價（開高低收）
 python scripts/twsthr/twsthr_backtest.py --data .tmp/twsthr/raw --out .tmp/twsthr/result
 ```
 
@@ -34,6 +35,7 @@ python scripts/twsthr/twsthr_backtest.py --data .tmp/twsthr/raw --out .tmp/twsth
   - 留強：排名仍在前 40%、還在均線之上、而且沒有從持有後的高點回落 20%，就繼續持有。
   - 汰弱：上面任一條件不成立就賣出，空出的位置補進目前最強的股票。
   - 成本：買進 0.1425%，賣出 0.4425%。均線週數設 ≤1 時不套用均線條件。
+  - 月資料：`load_monthly_panel()` 讀取月股價。把開盤價表傳給 `backtest_strength(..., exec_price=開盤價)`，就會在月底收盤後決策、下個月開盤成交。
 - **成本**：預設來回 0.585%（手續費 0.1425%×2 + 證交稅 0.3%）。可用 `--cost` 調整。
 
 ## 已知限制
