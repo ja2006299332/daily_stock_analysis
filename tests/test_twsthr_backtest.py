@@ -139,3 +139,30 @@ def test_rank_ignores_mechanical_jump_from_capital_event():
     p["event"].loc[idx[3], "A"] = True
     first = bt.backtest_rank(p, mode="big", cost=0.0).iloc[0]
     assert first["picks"] == "B"
+
+
+def test_strength_keeps_winner_and_cuts_loser():
+    p = _panel(n_weeks=30)
+    idx = p["close"].index
+    up = pd.Series([100 * 1.03 ** k for k in range(30)], index=idx)
+    p["close"]["A"] = up                       # 持續走強：應一路續抱
+    p["close"]["B"] = up.where(idx < idx[14], up.iloc[13] * 0.7)  # 第 14 週崩跌
+    for c in "CDEF":
+        p["close"][c] = 100.0 + pd.Series(range(30), index=idx) * 0.01 * (ord(c) - 66)
+    wdf, tdf = bt.backtest_strength(p, slots=2, lookback=4, buy_frac=0.34, keep_frac=0.5,
+                                    ma=4, stop=0.2, buy_cost=0.0, sell_cost=0.0)
+    first_week = wdf.iloc[0]
+    assert set(first_week["held"].split(",")) == {"A", "B"}
+    # B 崩跌後，在下一個資料日（第 15 週）收盤賣出，不會用崩跌當週價格
+    b_trade = tdf[tdf["code"] == "B"].iloc[0]
+    assert b_trade["exit_date"] == idx[15]
+    assert "A" not in set(tdf["code"])          # A 從未被汰除
+    assert "A" in wdf.iloc[-1]["held"].split(",")
+
+
+def test_strength_ma_disabled_still_trades():
+    p = _panel(n_weeks=20)
+    idx = p["close"].index
+    p["close"]["A"] = pd.Series([100 * 1.02 ** k for k in range(20)], index=idx)
+    wdf, _ = bt.backtest_strength(p, slots=1, ma=0, stop=1.0, buy_cost=0.0, sell_cost=0.0)
+    assert (wdf["n_held"] > 0).any()

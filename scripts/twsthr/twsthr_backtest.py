@@ -228,6 +228,94 @@ def backtest_streak(panel: Dict[str, pd.DataFrame], streak: int = 3, reverse: in
     return pd.DataFrame(trades)
 
 
+# ---------------------------------------------------------------- 規則 M（汰弱留強）
+
+BUY_COST = 0.001425
+SELL_COST = 0.001425 + 0.003
+
+
+def backtest_strength(panel: Dict[str, pd.DataFrame], slots: int = 5, lookback: int = 4,
+                      buy_frac: float = 0.1, keep_frac: float = 0.4, ma: int = 8,
+                      stop: float = 0.2, chip_confirm: bool = False,
+                      buy_cost: float = BUY_COST, sell_cost: float = SELL_COST) -> tuple:
+    """以股價強弱做汰弱留強，每週檢查一次。
+
+    強弱 = 近 lookback 週漲幅的橫向排名百分位（1 = 最強）。
+    - 選強進場：排名在前 buy_frac，且收盤價在 ma 週均線之上；
+      chip_confirm=True 時另需近 lookback 週 >1000張比例上升（籌碼確認，股本事件週不算）。
+    - 留強：已持有者只要排名仍在前 keep_frac、在均線之上、且未從持有後高點回落 stop，就續抱。
+    - 汰弱：任一條件不成立即賣出，空出的位置補進目前最強的候選股。
+    - 部位：最多 slots 檔，每檔 1/slots 資金，沒補滿的部位放現金（報酬 0）。
+    時間：第 i 個資料日收盤後決策，第 i+1 個資料日收盤成交。
+
+    回傳 (每週績效 DataFrame, 交易明細 DataFrame)。
+    """
+    close = panel["close"]
+    px = close.ffill()
+    mom = close / close.shift(lookback) - 1
+    rank = mom.rank(axis=1, pct=True)
+    if ma > 1:
+        ma_line = close.rolling(ma, min_periods=ma).mean()
+    else:  # ma<=1：不套用均線過濾
+        ma_line = pd.DataFrame(float("-inf"), index=close.index, columns=close.columns)
+    if chip_confirm:
+        chip_ok = (panel["big1000_pct"].diff(lookback) > 0) & ~event_mask(panel, lookback)
+    n = len(close.index)
+    held: Dict[str, dict] = {}
+    weeks, trades = [], []
+    for i in range(max(lookback, ma), n - 2):
+        c_i, r_i, m_i = close.iloc[i], rank.iloc[i], ma_line.iloc[i]
+        exe = i + 1
+        sells, buys = [], []
+        for code, pos in held.items():
+            if pd.isna(c_i[code]):
+                continue
+            pos["peak"] = max(pos["peak"], c_i[code])
+            weak = (not r_i[code] >= 1 - keep_frac) or c_i[code] < m_i[code] \
+                or c_i[code] <= pos["peak"] * (1 - stop)
+            if weak and pd.notna(close.iloc[exe][code]):
+                sells.append(code)
+        for code in sells:
+            pos = held.pop(code)
+            trades.append({"code": code, "entry_date": close.index[pos["entry"]],
+                           "exit_date": close.index[exe], "weeks": exe - pos["entry"],
+                           "return": close.iloc[exe][code] / pos["price"] - 1 - buy_cost - sell_cost})
+        cand = r_i[(r_i >= 1 - buy_frac) & (c_i > m_i) & close.iloc[exe].notna()]
+        if chip_confirm:
+            cand = cand[chip_ok.iloc[i][cand.index]]
+        for code in cand.sort_values(ascending=False).index:
+            if len(held) >= slots:
+                break
+            if code in held or code in sells:
+                continue
+            held[code] = {"entry": exe, "price": close.iloc[exe][code],
+                          "peak": close.iloc[exe][code]}
+            buys.append(code)
+        wk = px.iloc[exe + 1] / px.iloc[exe] - 1
+        gross = sum(wk[c] for c in held if pd.notna(wk[c])) / slots
+        cost = (len(buys) * buy_cost + len(sells) * sell_cost) / slots
+        valid = close.iloc[exe + 1].notna() & close.iloc[exe].notna()
+        weeks.append({"date": close.index[exe + 1], "strategy": gross - cost,
+                      "benchmark": wk[valid].mean(), "n_held": len(held),
+                      "buys": len(buys), "sells": len(sells), "held": ",".join(sorted(held))})
+    wdf = pd.DataFrame(weeks)
+    if not wdf.empty:
+        wdf["excess"] = wdf["strategy"] - wdf["benchmark"]
+    return wdf, pd.DataFrame(trades)
+
+
+def summarize_weekly(wdf: pd.DataFrame) -> dict:
+    years = len(wdf) / 52
+    cum_s = (1 + wdf["strategy"]).prod() - 1
+    cum_b = (1 + wdf["benchmark"]).prod() - 1
+    s = summarize_excess(wdf["excess"])
+    return {"weeks": len(wdf), "cum": cum_s, "cum_bench": cum_b,
+            "ann": (1 + cum_s) ** (1 / years) - 1, "ann_bench": (1 + cum_b) ** (1 / years) - 1,
+            "excess_4w": s.mean_excess * 4, "t": s.t_stat, "mdd": max_drawdown(wdf["strategy"]),
+            "mdd_bench": max_drawdown(wdf["benchmark"]),
+            "avg_held": wdf["n_held"].mean(), "trades_per_year": wdf["buys"].sum() / years}
+
+
 # ---------------------------------------------------------------- 統計
 
 @dataclass
@@ -308,6 +396,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     rank_df = backtest_rank(panel, args.hold, args.top_frac, args.lookback, args.cost,
                            args.score)
     streak_df = backtest_streak(panel, cost=args.cost)
+    strength = {name: backtest_strength(panel, chip_confirm=chip)
+                for name, chip in (("M1 汰弱留強", False), ("M2 汰弱留強+籌碼確認", True))}
     print(f"載入 {panel['close'].shape[1]} 檔，{panel['close'].shape[0]} 個資料日")
     if not args.no_adjust:
         n_split = sum(ev["price_date"] is not None for ev in events)
@@ -317,6 +407,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"  分割還原 {ev['code']}：張數 ×{ev['factor']:.3f}（{ev['lots_date'].date()}），"
                       f"股價斷層 {ev['price_date'].date()}")
     print(report(rank_df, streak_df, args.hold, args.score))
+    print("\n" + "=" * 60 + "\n規則 M：股價強弱汰弱留強（每週檢查，最多 5 檔）\n" + "=" * 60)
+    for name, (wdf, tdf) in strength.items():
+        if wdf.empty:
+            print(f"{name}：資料不足")
+            continue
+        m = summarize_weekly(wdf)
+        win = (tdf["return"] > 0).mean() if not tdf.empty else float("nan")
+        print(f"{name}：累積 {m['cum']:+.1%}（年化 {m['ann']:+.1%}），基準 {m['cum_bench']:+.1%}"
+              f"（年化 {m['ann_bench']:+.1%}）\n  每 4 週超額 {m['excess_4w']:+.2%}，t={m['t']:.2f}，"
+              f"最大回撤 {m['mdd']:.1%}（基準 {m['mdd_bench']:.1%}），平均持股 {m['avg_held']:.1f} 檔，"
+              f"每年 {m['trades_per_year']:.0f} 筆交易，勝率 {win:.0%}")
     if args.out:
         args.out.mkdir(parents=True, exist_ok=True)
         rank_df.to_csv(args.out / "rule_c_periods.csv", index=False)
