@@ -8,7 +8,8 @@
     所以一律在「下一筆資料日」t_{i+1} 的收盤價進場，之後也以資料日收盤價出場。
 
 規則 C（橫向排名，主要規則）：
-    每 hold 週，在所有股票中計算
+    --score big：只用「近 4 週 >1000張大股東持有百分比 變化」排名（最簡版本）。
+    --score combined（預設）：每 hold 週，在所有股票中計算
         分數 = 排名百分位(近 4 週 >1000張大股東持有百分比 變化)
              + 排名百分位(−近 4 週 總股東人數 變化率)
     買分數前 top_frac 的股票等權重，持有 hold 週。
@@ -65,8 +66,18 @@ def _pct_rank(s: pd.Series) -> pd.Series:
 
 # ---------------------------------------------------------------- 規則 C
 
-def rank_scores(panel: Dict[str, pd.DataFrame], lookback: int = 4) -> pd.DataFrame:
+SCORE_MODES = ("combined", "big")
+
+
+def rank_scores(panel: Dict[str, pd.DataFrame], lookback: int = 4,
+                mode: str = "combined") -> pd.DataFrame:
+    """mode="combined"：大戶比例變化 + 股東人數變化（各取排名百分位相加）；
+    mode="big"：只用近 lookback 週 >1000張大股東持有百分比的變化（單一條件、無加權）。"""
+    if mode not in SCORE_MODES:
+        raise ValueError(f"未知的 score mode: {mode}")
     d_big = panel["big1000_pct"].diff(lookback)
+    if mode == "big":
+        return d_big
     d_holders = panel["holders"].pct_change(lookback, fill_method=None)
     valid = d_big.notna() & d_holders.notna()
     score = (d_big.where(valid).apply(_pct_rank, axis=1)
@@ -75,9 +86,10 @@ def rank_scores(panel: Dict[str, pd.DataFrame], lookback: int = 4) -> pd.DataFra
 
 
 def backtest_rank(panel: Dict[str, pd.DataFrame], hold: int = 4, top_frac: float = 0.1,
-                  lookback: int = 4, cost: float = DEFAULT_COST) -> pd.DataFrame:
+                  lookback: int = 4, cost: float = DEFAULT_COST,
+                  mode: str = "combined") -> pd.DataFrame:
     close = panel["close"]
-    score = rank_scores(panel, lookback)
+    score = rank_scores(panel, lookback, mode)
     rows = []
     prev: set = set()
     n = len(close.index)
@@ -173,8 +185,9 @@ def max_drawdown(returns: pd.Series) -> float:
     return float((curve / curve.cummax() - 1).min())
 
 
-def report(rank_df: pd.DataFrame, streak_df: pd.DataFrame, hold: int) -> str:
-    lines = ["=" * 60, "規則 C：橫向排名（每 %d 週換股）" % hold, "=" * 60]
+def report(rank_df: pd.DataFrame, streak_df: pd.DataFrame, hold: int,
+           mode: str = "combined") -> str:
+    lines = ["=" * 60, "規則 C：橫向排名（score=%s，每 %d 週換股）" % (mode, hold), "=" * 60]
     if rank_df.empty:
         lines.append("沒有可用的期間（資料不足）")
     else:
@@ -214,15 +227,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--hold", type=int, default=4, help="規則 C 持有/換股週數")
     p.add_argument("--top-frac", type=float, default=0.1, help="規則 C 買前多少比例")
     p.add_argument("--lookback", type=int, default=4, help="規則 C 回看週數")
+    p.add_argument("--score", choices=SCORE_MODES, default="combined",
+                   help="規則 C 分數：combined=大戶比例+股東人數；big=只用大戶比例")
     p.add_argument("--cost", type=float, default=DEFAULT_COST, help="來回交易成本")
     p.add_argument("--out", type=Path, default=None, help="輸出明細 CSV 的資料夾")
     args = p.parse_args(argv)
 
     panel = load_panel(args.data)
-    rank_df = backtest_rank(panel, args.hold, args.top_frac, args.lookback, args.cost)
+    rank_df = backtest_rank(panel, args.hold, args.top_frac, args.lookback, args.cost,
+                           args.score)
     streak_df = backtest_streak(panel, cost=args.cost)
     print(f"載入 {panel['close'].shape[1]} 檔，{panel['close'].shape[0]} 個資料日")
-    print(report(rank_df, streak_df, args.hold))
+    print(report(rank_df, streak_df, args.hold, args.score))
     if args.out:
         args.out.mkdir(parents=True, exist_ok=True)
         rank_df.to_csv(args.out / "rule_c_periods.csv", index=False)

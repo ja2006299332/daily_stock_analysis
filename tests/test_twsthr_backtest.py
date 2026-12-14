@@ -87,3 +87,15 @@ def test_streak_rule_triggers_and_respects_max_hold():
 def test_summarize_excess_small_sample():
     s = bt.summarize_excess(pd.Series([0.01]))
     assert s.n == 1 and pd.isna(s.t_stat)
+
+
+def test_big_mode_ignores_holders():
+    p = _panel()
+    idx = p["close"].index
+    # A 大戶比例上升，但股東人數暴增；big 模式仍應選 A，combined 模式不應只看大戶
+    p["big1000_pct"]["A"] = 50.0 + pd.Series(range(30), index=idx) * 0.1
+    p["holders"]["A"] = 1000.0 + pd.Series(range(30), index=idx) * 100
+    p["holders"]["B"] = 1000.0 - pd.Series(range(30), index=idx) * 10
+    assert bt.backtest_rank(p, mode="big", cost=0.0).iloc[0]["picks"] == "A"
+    with pytest.raises(ValueError):
+        bt.rank_scores(p, mode="unknown")
