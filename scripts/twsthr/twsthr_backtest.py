@@ -22,8 +22,11 @@
 
 成本：預設來回 0.585%（手續費 0.1425%×2 + 證交稅 0.3%，未計折讓；需查證你的券商費率）。
 
+股本事件（預設開啟，--no-adjust 關閉）：
+    用集保總張數的跳動偵測分割/配股/合併；分割會還原股價斷層，事件前後的籌碼訊號一律遮蔽。
+
 已知限制（報告中也會列出）：
-    - 收盤價未還原除權息，配息會被算成虧損（策略與基準同樣受影響）。
+    - 收盤價未還原現金股利，配息會被算成虧損（策略與基準同樣受影響）。
     - 清單用今天的大型股，有存活者偏差。
     - 規則 A 的交易視窗會重疊，t 值會高估顯著性。
 
@@ -48,16 +51,79 @@ DEFAULT_COST = 0.001425 * 2 + 0.003
 
 # ---------------------------------------------------------------- 資料
 
-def load_panel(data_dir: Path) -> Dict[str, pd.DataFrame]:
-    """讀取所有 CSV，回傳 {欄位: 寬表(index=資料日, columns=代號)}。"""
-    frames = {}
+def detect_capital_events(df: pd.DataFrame, event_thr: float = 0.05,
+                          split_thr: float = 0.2, window: int = 8,
+                          tol: float = 0.25) -> List[dict]:
+    """只用網站欄位偵測股本變動（分割、配股、合併、減資）。
+
+    - 集保總張數單週變動 > event_thr：視為股本事件，前後的籌碼數字不可直接比較。
+    - 變動 > split_thr：在事件前後 window 週內找一週收盤價變化 ≈ 1/張數倍數
+      （對數誤差 < tol × |log 倍數|），找到就視為分割，用該倍數還原之前的股價。
+      找不到（例如合併、現增）則不調整股價，只遮蔽籌碼訊號。
+    """
+    df = df.sort_index()
+    lots_ratio = df["total_lots"] / df["total_lots"].shift(1)
+    log_px = (df["close"] / df["close"].shift(1)).apply(math.log)
+    events = []
+    for pos in range(1, len(df)):
+        f = lots_ratio.iloc[pos]
+        if pd.isna(f) or abs(f - 1) <= event_thr:
+            continue
+        ev = {"lots_date": df.index[pos], "factor": float(f), "price_date": None}
+        if abs(f - 1) > split_thr:
+            target = -math.log(f)
+            lo, hi = max(1, pos - window), min(len(df) - 1, pos + window)
+            cand = (log_px.iloc[lo:hi + 1] - target).abs().dropna()
+            if not cand.empty and cand.min() < tol * abs(target):
+                ev["price_date"] = cand.idxmin()
+        events.append(ev)
+    return events
+
+
+def clean_stock(df: pd.DataFrame, **kwargs) -> tuple:
+    """回傳 (還原股價後的 df, 事件週旗標 Series, 事件清單)。"""
+    df = df.sort_index().copy()
+    events = detect_capital_events(df, **kwargs)
+    flag = pd.Series(False, index=df.index)
+    for ev in events:
+        dates = [ev["lots_date"]] + ([ev["price_date"]] if ev["price_date"] is not None else [])
+        flag[(df.index >= min(dates)) & (df.index <= max(dates))] = True
+        if ev["price_date"] is not None:
+            df.loc[df.index < ev["price_date"], "close"] /= ev["factor"]
+    return df, flag, events
+
+
+def load_panel(data_dir: Path, adjust: bool = True,
+               events_out: Optional[List[dict]] = None) -> Dict[str, pd.DataFrame]:
+    """讀取所有 CSV，回傳 {欄位: 寬表(index=資料日, columns=代號)}，另含 "event" 旗標表。
+
+    adjust=True 時還原分割造成的股價斷層，並標記股本事件週（籌碼訊號會避開）。
+    """
+    frames, flags = {}, {}
     for csv in sorted(data_dir.glob("*.csv")):
-        df = pd.read_csv(csv, parse_dates=["date"])
-        frames[csv.stem] = df.drop_duplicates("date").set_index("date")
+        df = pd.read_csv(csv, parse_dates=["date"]).drop_duplicates("date").set_index("date")
+        if adjust:
+            df, flag, events = clean_stock(df)
+            if events_out is not None:
+                events_out.extend(dict(ev, code=csv.stem) for ev in events)
+        else:
+            flag = pd.Series(False, index=df.index)
+        frames[csv.stem], flags[csv.stem] = df, flag
     if not frames:
         raise FileNotFoundError(f"{data_dir} 沒有任何 CSV，請先執行 twsthr_fetch.py")
-    return {f: pd.DataFrame({c: d[f] for c, d in frames.items()}).sort_index()
-            for f in FIELDS}
+    panel = {f: pd.DataFrame({c: d[f] for c, d in frames.items()}).sort_index()
+             for f in FIELDS}
+    panel["event"] = (pd.DataFrame(flags).reindex(panel["close"].index)
+                      .astype("boolean").fillna(False).astype(bool))
+    return panel
+
+
+def event_mask(panel: Dict[str, pd.DataFrame], window: int) -> pd.DataFrame:
+    """回看 window 週內有股本事件 → True（該週籌碼變化不可信）。"""
+    ev = panel.get("event")
+    if ev is None:
+        return pd.DataFrame(False, index=panel["close"].index, columns=panel["close"].columns)
+    return ev.astype(float).rolling(window, min_periods=1).max().fillna(0).astype(bool)
 
 
 def _pct_rank(s: pd.Series) -> pd.Series:
@@ -75,7 +141,7 @@ def rank_scores(panel: Dict[str, pd.DataFrame], lookback: int = 4,
     mode="big"：只用近 lookback 週 >1000張大股東持有百分比的變化（單一條件、無加權）。"""
     if mode not in SCORE_MODES:
         raise ValueError(f"未知的 score mode: {mode}")
-    d_big = panel["big1000_pct"].diff(lookback)
+    d_big = panel["big1000_pct"].diff(lookback).where(~event_mask(panel, lookback))
     if mode == "big":
         return d_big
     d_holders = panel["holders"].pct_change(lookback, fill_method=None)
@@ -126,9 +192,11 @@ def backtest_streak(panel: Dict[str, pd.DataFrame], streak: int = 3, reverse: in
         up = panel["big1000_pct"][code].diff()
         dn = panel["holders"][code].diff()
         enter_sig = ((up > 0).rolling(streak).sum() == streak) & \
-                    ((dn < 0).rolling(streak).sum() == streak)
-        exit_sig = ((up < 0).rolling(reverse).sum() == reverse) | \
-                   ((dn > 0).rolling(reverse).sum() == reverse)
+                    ((dn < 0).rolling(streak).sum() == streak) & \
+                    ~event_mask(panel, streak)[code]
+        exit_sig = (((up < 0).rolling(reverse).sum() == reverse) |
+                    ((dn > 0).rolling(reverse).sum() == reverse)) & \
+            ~event_mask(panel, reverse)[code]
         i = 0
         while i < n - 1:
             if not enter_sig.iloc[i]:
@@ -216,7 +284,7 @@ def report(rank_df: pd.DataFrame, streak_df: pd.DataFrame, hold: int,
             f"平均每筆超額（vs 同期等權重）：{s.mean_excess:+.2%}   t 值：{s.t_stat:.2f}（交易重疊，會高估）",
         ]
     lines += ["", "判讀：|t| < 2 時，結果和運氣無法區分。",
-              "限制：收盤價未還原除權息；清單有存活者偏差；成本為估計值。"]
+              "限制：未還原現金股利；清單有存活者偏差；成本為估計值。"]
     return "\n".join(lines)
 
 
@@ -231,13 +299,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                    help="規則 C 分數：combined=大戶比例+股東人數；big=只用大戶比例")
     p.add_argument("--cost", type=float, default=DEFAULT_COST, help="來回交易成本")
     p.add_argument("--out", type=Path, default=None, help="輸出明細 CSV 的資料夾")
+    p.add_argument("--no-adjust", action="store_true",
+                   help="不偵測股本事件、不還原分割股價（對照用）")
     args = p.parse_args(argv)
 
-    panel = load_panel(args.data)
+    events: List[dict] = []
+    panel = load_panel(args.data, adjust=not args.no_adjust, events_out=events)
     rank_df = backtest_rank(panel, args.hold, args.top_frac, args.lookback, args.cost,
                            args.score)
     streak_df = backtest_streak(panel, cost=args.cost)
     print(f"載入 {panel['close'].shape[1]} 檔，{panel['close'].shape[0]} 個資料日")
+    if not args.no_adjust:
+        n_split = sum(ev["price_date"] is not None for ev in events)
+        print(f"股本事件 {len(events)} 筆（其中還原分割股價 {n_split} 筆），事件後籌碼訊號已遮蔽")
+        for ev in events:
+            if ev["price_date"] is not None:
+                print(f"  分割還原 {ev['code']}：張數 ×{ev['factor']:.3f}（{ev['lots_date'].date()}），"
+                      f"股價斷層 {ev['price_date'].date()}")
     print(report(rank_df, streak_df, args.hold, args.score))
     if args.out:
         args.out.mkdir(parents=True, exist_ok=True)

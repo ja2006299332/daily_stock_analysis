@@ -99,3 +99,43 @@ def test_big_mode_ignores_holders():
     assert bt.backtest_rank(p, mode="big", cost=0.0).iloc[0]["picks"] == "A"
     with pytest.raises(ValueError):
         bt.rank_scores(p, mode="unknown")
+
+
+def _stock(n=20):
+    idx = pd.date_range("2025-01-03", periods=n, freq="7D")
+    return pd.DataFrame({"total_lots": 1000.0, "holders": 500.0, "big1000_pct": 50.0,
+                         "close": 100.0}, index=idx)
+
+
+def test_split_with_lagged_price_gap_is_adjusted():
+    df = _stock()
+    idx = df.index
+    df.loc[idx[6]:, "close"] = 25.0          # 股價先斷層（1 股拆 4 股）
+    df.loc[idx[9]:, "total_lots"] = 4000.0   # 集保張數 3 週後才更新
+    df.loc[idx[9]:, "big1000_pct"] = 60.0    # 大戶比例機械性跳升
+    adj, flag, events = bt.clean_stock(df)
+    assert len(events) == 1 and events[0]["price_date"] == idx[6]
+    assert adj["close"].tolist() == [25.0] * 20
+    assert flag[idx[6]:idx[9]].all() and not flag[idx[10]:].any()
+
+
+def test_merger_masks_signal_without_price_adjust():
+    df = _stock()
+    idx = df.index
+    df.loc[idx[5]:, "total_lots"] = 1900.0   # 合併：張數 ×1.9，股價沒有斷層
+    df.loc[idx[5]:, "close"] = 92.0
+    adj, flag, events = bt.clean_stock(df)
+    assert events[0]["price_date"] is None
+    assert adj["close"].iloc[0] == 100.0
+    assert flag.sum() == 1
+
+
+def test_rank_ignores_mechanical_jump_from_capital_event():
+    p = _panel()
+    idx = p["close"].index
+    p["big1000_pct"].loc[idx[3]:, "A"] = 70.0  # A 因分割大戶比例跳升
+    p["big1000_pct"]["B"] = 50.0 + pd.Series(range(30), index=idx) * 0.01
+    p["event"] = pd.DataFrame(False, index=idx, columns=p["close"].columns)
+    p["event"].loc[idx[3], "A"] = True
+    first = bt.backtest_rank(p, mode="big", cost=0.0).iloc[0]
+    assert first["picks"] == "B"
