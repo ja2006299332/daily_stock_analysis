@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import numpy as np
 import pandas as pd
 
 FIELDS = ["holders", "big1000_pct", "close"]
@@ -251,53 +252,62 @@ def backtest_strength(panel: Dict[str, pd.DataFrame], slots: int = 5, lookback: 
     回傳 (每週績效 DataFrame, 交易明細 DataFrame)。
     """
     close = panel["close"]
-    px = close.ffill()
+    dates, codes = close.index, list(close.columns)
+    c = close.to_numpy(dtype=float)
+    px = close.ffill().to_numpy(dtype=float)
     mom = close / close.shift(lookback) - 1
-    rank = mom.rank(axis=1, pct=True)
+    rank = mom.rank(axis=1, pct=True).to_numpy(dtype=float)
     if ma > 1:
-        ma_line = close.rolling(ma, min_periods=ma).mean()
+        ma_line = close.rolling(ma, min_periods=ma).mean().to_numpy(dtype=float)
     else:  # ma<=1：不套用均線過濾
-        ma_line = pd.DataFrame(float("-inf"), index=close.index, columns=close.columns)
+        ma_line = np.full(c.shape, -np.inf)
     if chip_confirm:
-        chip_ok = (panel["big1000_pct"].diff(lookback) > 0) & ~event_mask(panel, lookback)
-    n = len(close.index)
-    held: Dict[str, dict] = {}
+        chip_ok = ((panel["big1000_pct"].diff(lookback) > 0)
+                   & ~event_mask(panel, lookback)).to_numpy(dtype=bool)
+    col_idx = np.arange(len(codes))
+    n = len(dates)
+    held: Dict[int, dict] = {}   # 欄位位置 → 部位（插入順序 = 進場順序）
     weeks, trades = [], []
-    for i in range(max(lookback, ma), n - 2):
-        c_i, r_i, m_i = close.iloc[i], rank.iloc[i], ma_line.iloc[i]
-        exe = i + 1
-        sells, buys = [], []
-        for code, pos in held.items():
-            if pd.isna(c_i[code]):
-                continue
-            pos["peak"] = max(pos["peak"], c_i[code])
-            weak = (not r_i[code] >= 1 - keep_frac) or c_i[code] < m_i[code] \
-                or c_i[code] <= pos["peak"] * (1 - stop)
-            if weak and pd.notna(close.iloc[exe][code]):
-                sells.append(code)
-        for code in sells:
-            pos = held.pop(code)
-            trades.append({"code": code, "entry_date": close.index[pos["entry"]],
-                           "exit_date": close.index[exe], "weeks": exe - pos["entry"],
-                           "return": close.iloc[exe][code] / pos["price"] - 1 - buy_cost - sell_cost})
-        cand = r_i[(r_i >= 1 - buy_frac) & (c_i > m_i) & close.iloc[exe].notna()]
-        if chip_confirm:
-            cand = cand[chip_ok.iloc[i][cand.index]]
-        for code in cand.sort_values(ascending=False).index:
-            if len(held) >= slots:
-                break
-            if code in held or code in sells:
-                continue
-            held[code] = {"entry": exe, "price": close.iloc[exe][code],
-                          "peak": close.iloc[exe][code]}
-            buys.append(code)
-        wk = px.iloc[exe + 1] / px.iloc[exe] - 1
-        gross = sum(wk[c] for c in held if pd.notna(wk[c])) / slots
-        cost = (len(buys) * buy_cost + len(sells) * sell_cost) / slots
-        valid = close.iloc[exe + 1].notna() & close.iloc[exe].notna()
-        weeks.append({"date": close.index[exe + 1], "strategy": gross - cost,
-                      "benchmark": wk[valid].mean(), "n_held": len(held),
-                      "buys": len(buys), "sells": len(sells), "held": ",".join(sorted(held))})
+    with np.errstate(invalid="ignore", divide="ignore"):
+        for i in range(max(lookback, ma), n - 2):
+            c_i, r_i, m_i = c[i], rank[i], ma_line[i]
+            exe = i + 1
+            c_exe = c[exe]
+            sells, buys = [], []
+            for j, pos in held.items():
+                if np.isnan(c_i[j]):
+                    continue
+                pos["peak"] = max(pos["peak"], c_i[j])
+                weak = (not r_i[j] >= 1 - keep_frac) or c_i[j] < m_i[j] \
+                    or c_i[j] <= pos["peak"] * (1 - stop)
+                if weak and not np.isnan(c_exe[j]):
+                    sells.append(j)
+            for j in sells:
+                pos = held.pop(j)
+                trades.append({"code": codes[j], "entry_date": dates[pos["entry"]],
+                               "exit_date": dates[exe], "weeks": exe - pos["entry"],
+                               "return": c_exe[j] / pos["price"] - 1 - buy_cost - sell_cost})
+            ok = (r_i >= 1 - buy_frac) & (c_i > m_i) & ~np.isnan(c_exe)
+            if chip_confirm:
+                ok &= chip_ok[i]
+            cand = col_idx[ok]
+            cand = cand[np.lexsort((cand, -r_i[cand]))]   # 強到弱；同分依欄位順序
+            sold = set(sells)
+            for j in cand:
+                if len(held) >= slots:
+                    break
+                if j in held or j in sold:
+                    continue
+                held[j] = {"entry": exe, "price": c_exe[j], "peak": c_exe[j]}
+                buys.append(j)
+            wk = px[exe + 1] / px[exe] - 1
+            gross = sum(wk[j] for j in held if not np.isnan(wk[j])) / slots
+            cost = (len(buys) * buy_cost + len(sells) * sell_cost) / slots
+            valid = ~np.isnan(c[exe + 1]) & ~np.isnan(c_exe)
+            weeks.append({"date": dates[exe + 1], "strategy": gross - cost,
+                          "benchmark": float(np.mean(wk[valid])) if valid.any() else float("nan"),
+                          "n_held": len(held), "buys": len(buys), "sells": len(sells),
+                          "held": ",".join(sorted(codes[j] for j in held))})
     wdf = pd.DataFrame(weeks)
     if not wdf.empty:
         wdf["excess"] = wdf["strategy"] - wdf["benchmark"]
