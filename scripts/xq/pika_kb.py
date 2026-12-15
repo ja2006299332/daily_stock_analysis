@@ -250,6 +250,58 @@ def to_xs(name, src, session, side, conds, evidence):
     return XS_TEMPLATE.format(name=name, src=src, evidence=evidence, body=body)
 
 
+def ratio(x: pd.Series) -> float:
+    eq = x.cumsum()
+    mdd = (eq - eq.cummax()).min()
+    return x.sum() / abs(mdd) if mdd < 0 else np.inf
+
+
+def tstat(x: pd.Series) -> float:
+    return x.mean() / (x.std(ddof=1) / np.sqrt(len(x))) if x.std() > 0 else 0.0
+
+
+def portfolio_select(items, y, disc=("2017-06", "2022-12"), test=("2023-01", "2026-12"), min_gain=0.05):
+    """組合層級的汰弱留強：在發現期一條一條加入「能讓組合 t 值變好」的知識，再到測試期驗收（看 t 值與 淨利/最大回撤）。
+    單一規則不賺、但能在組合裡避險的知識，也會被選上。"""
+    legs = {}
+    for b in items:
+        if b["id"].startswith("always@day"):
+            continue
+        sd = 1 if b["side"] == "long" else -1
+        pnl = (sd * y[b["session"]] - COST_BPS).where(b["mask"].fillna(False).astype(bool)).fillna(0)
+        legs[b["id"]] = pnl
+    D = pd.DataFrame(legs)
+    Dd, Dt = D[disc[0]:disc[1]], D[test[0]:test[1]]
+    # 方向在發現期重新決定（只用發現期）
+    for c in D:
+        if Dd[c].sum() < 0:
+            D[c] = (-(D[c] + COST_BPS) - COST_BPS).where(D[c] != 0, 0)
+    Dd, Dt = D[disc[0]:disc[1]], D[test[0]:test[1]]
+    chosen, cur = [], None
+    while True:
+        # 目標用每日組合損益的 t 值：獎勵「穩定、次數多」，避免只挑到少數幾筆運氣好的規則
+        best, best_r = None, (tstat(Dd[chosen].sum(axis=1)) if chosen else 0)
+        for c in D:
+            if c in chosen:
+                continue
+            r = tstat(Dd[chosen + [c]].sum(axis=1))
+            if r > best_r * (1 + min_gain):
+                best, best_r = c, r
+        if best is None or len(chosen) >= 8:
+            break
+        chosen.append(best)
+    out = {"chosen": chosen, "disc": disc, "test": test}
+    if chosen:
+        for lab, X in [("disc", Dd), ("test", Dt)]:
+            x = X[chosen].sum(axis=1)
+            out[lab + "_ratio"] = round(float(ratio(x)), 2)
+            out[lab + "_t"] = round(float(tstat(x)), 2)
+            out[lab + "_sum_bps"] = round(float(x.sum()), 0)
+        for lab, X in [("disc", Dd), ("test", Dt)]:
+            out[lab + "_each"] = {c: round(float(ratio(X[c])), 2) for c in chosen}
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description="PIKA 知識庫：灌入、驗證、萃取、輸出 XQ")
     ap.add_argument("--sql-dir", type=Path)
@@ -257,6 +309,7 @@ def main():
     ap.add_argument("--taifex-daily", type=Path, help="期交所日資料 CSV（例如小型電子 TE），取代 1 分 K")
     ap.add_argument("--global", dest="glob", type=Path)
     ap.add_argument("--out-dir", type=Path, default=Path("pika_out"))
+    ap.add_argument("--portfolio", action="store_true", help="組合層級汰弱留強（發現期 2017-06~2022，測試期 2023~）")
     a = ap.parse_args()
     if a.taifex_daily:
         s = load_taifex_daily(a.taifex_daily)
@@ -299,6 +352,13 @@ def main():
             name = b["id"].replace(" & ", "__").replace("@", "_")
             (a.out_dir / f"pika_{name}.xs").write_text(to_xs(b["id"], b["src"], b["session"], b["side"], b["xs"], ev), encoding="utf-8")
             n_xs += 1
+    if a.portfolio:
+        pf = portfolio_select(base, y)
+        (a.out_dir / "portfolio.json").write_text(json.dumps(pf, ensure_ascii=False, indent=1), encoding="utf-8")
+        print("組合選出：", pf["chosen"])
+        if pf["chosen"]:
+            print(f"  發現期 比值 {pf['disc_ratio']} t={pf['disc_t']}（總和 {pf['disc_sum_bps']:.0f} 萬分之一）→ 測試期 比值 {pf['test_ratio']} t={pf['test_t']}（總和 {pf['test_sum_bps']:.0f}）")
+            print("  單獨比值 發現/測試：", {c: (pf['disc_each'][c], pf['test_each'][c]) for c in pf['chosen']})
     exp = [b["id"] for b in allk if b["verdict"] == "expired"]
     if exp:
         print("已失效的知識（早期有效、近年無效）：", ", ".join(exp))
