@@ -1,33 +1,32 @@
 // ============================================================
-// 台指 / 電子 汰弱留強 + 日曆過濾（同一支腳本，分別掛兩個商品）
-//   小台：商品 FIMTX*1.TF，OtherSymbol 填小型電子期連續月（代碼需在 XQ 確認）
-//   小型電子：商品 小型電子期連續月，OtherSymbol 填 FIMTX*1.TF
-//   （也可用大台 FITX*1.TF / 電子期 FITE*1.TF，RiskBudget 改約 200000）
+// 台指 / 電子 汰弱留強 + 日曆過濾（同一支腳本，掛兩個商品）
+//   小型電子期連續月（代碼需在 XQ 確認）：EnableNight = true，OtherSymbol 填 FIMTX*1.TF
+//   小台 FIMTX*1.TF：EnableNight = false（只做日盤跳空空單），OtherSymbol 不用
+//   （改用大台 FITX*1.TF / 電子期 FITE*1.TF 時，RiskBudget 改約 230000）
 //
 // 研究依據（Python 模擬，期交所日盤/夜盤開高低收；台指部分另用 1 分 K 驗證）
-//   2020/01/02~2026/01/02，小台 + 小型電子合計，RiskBudget 30000，無滑價（同截圖設定）
-//   手續費假設每口每邊 60 元（需查證）
-//     淨利 4,421,915｜最大回撤 -177,119｜淨利/回撤 25.0｜獲利因子 1.64
-//     截圖：     4,224,200｜          -199,800｜          21.1｜        1.42
-//   前段 2020~2022 比值 9.6、後段 2023~2025 比值 15.5（兩段都賺）
-//   ※ 每邊加 1 檔滑價：比值 20.8，約與截圖打平
-//   ※ 2026 年（完全沒用來挑規則）：淨利 662,747、比值 2.6、獲利因子 1.38，明顯變弱
-//   ※ 日曆過濾是看過 2020~2025 兩段資料後加入的，只有 2026 是乾淨的樣本外
+//   2020/01/02~2026/01/02，兩商品合計，RiskBudget 35000，手續費每口每邊 60 元（需查證）
+//                      淨利        最大回撤   淨利/回撤  獲利因子
+//     無滑價          4,845,606   -192,764     25.1      1.79
+//     每邊 1 檔滑價    4,527,306   -198,514     22.8      1.73
+//     截圖            4,224,200   -199,800     21.1      1.42
+//   分段（含滑價）：2020~2022 比值 11.1、2023~2025 比值 14.2；2026 比值 2.6、獲利因子 1.42
+//   ※ 手續費改每邊 80 元 + 滑價：比值 21.1，與截圖打平
+//   ※ 參數敏感：LookbackDays 改 5 或 20，比值掉到 10~15（獲利因子仍 1.4~1.7）
+//   ※ 日曆過濾、去掉台指夜盤是看過 2020~2025 資料後決定的，只有 2026 是乾淨樣本外
 //
 // 規則（每天）
-//  A. 13:44 決定夜盤多單：
-//     - 本商品 10 日漲幅 > 0，且 >= 另一商品（汰弱留強：只做較強的）
-//     - 今天不是週五（不抱週末），且今天日期 < 當月天數 - 4（避開月底）
-//     口數 = 2 × RiskBudget ÷ (20 日平均日振幅 × 每點價值)，至少 1 口
-//     夜盤收盤價 <= 進場價 × (1 - StopPct%) → 停損；否則 04:59 平倉
-//  B. 日盤第一根：開盤 <= 夜盤收盤 × (1 - GapPct%) → 放空，13:44 平倉
+//  A.（EnableNight）13:44：電子 10 日漲幅 > 0 且 > 台指 10 日漲幅（電子較強才做）
+//     今天不是週五、日期 < 當月天數 - 4 → 夜盤做多
+//     口數 = 2 × RiskBudget ÷ (20 日平均日振幅 × 每點價值)；跌破進場價 × (1 - 0.6%) 停損；04:59 平倉
+//  B. 日盤第一根：開盤 <= 夜盤收盤 × (1 - 0.5%) → 放空，13:44 平倉
 //     口數 = RiskBudget ÷ (20 日平均日振幅 × 每點價值)
 //
 // 執行：頻率 1 分鐘、含夜盤
-// 需在 XQ 確認：GetSymbolField、DayOfWeek（週五=5？）、DayOfMonth、Month、Year 函數寫法、
+// 需在 XQ 確認：GetSymbolField、DayOfWeek（週五=5？）、DayOfMonth、Month、Year、Mod、
 //              BigPointValue、K 棒 Time 是開始或結束時間、小型電子期商品代碼
 // ============================================================
-input: OtherSymbol("FITE*1.TF", "比較強弱的另一商品"), RiskBudget(30000, "每口風險預算(元)"),
+input: EnableNight(true, "做夜盤多單"), OtherSymbol("FIMTX*1.TF", "比較強弱的另一商品"), RiskBudget(35000, "每口風險預算(元)"),
        LookbackDays(10, "強弱比較天數"), StopPct(0.6, "夜盤停損%"), GapPct(0.5, "跳空做空門檻%"),
        UseCalendar(true, "日曆過濾");
 var: intrabarpersist nightEntry(0), intrabarpersist nightClose(0), intrabarpersist dayOpened(false),
@@ -70,8 +69,8 @@ if Time = 134400 then begin
     calOK = (not UseCalendar) or (DayOfWeek(Date) <> 5 and DayOfMonth(Date) < mDays - 4);
 
     myRet = Close / GetField("Close", "D")[LookbackDays] - 1;
-    otherRet = GetSymbolField(OtherSymbol, "Close", "D") / GetSymbolField(OtherSymbol, "Close", "D")[LookbackDays] - 1;
-    if calOK and myRet > 0 and myRet >= otherRet and atr > 0 then begin
+    if EnableNight then otherRet = GetSymbolField(OtherSymbol, "Close", "D") / GetSymbolField(OtherSymbol, "Close", "D")[LookbackDays] - 1;
+    if EnableNight and calOK and myRet > 0 and myRet > otherRet and atr > 0 then begin
         lots = MaxList(1, Round(2 * RiskBudget / (atr * BigPointValue), 0));
         SetPosition(lots, MARKET);
         nightEntry = Close;
