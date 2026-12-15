@@ -6,6 +6,7 @@
   2. 驗證（知識萃取）：把資料切成 3 段時間。第 1 段決定方向，
      第 2、3 段必須同方向、扣成本後仍賺錢，且 t 值 >= 2，才算「已驗證 verified」。
      只有第 2、3 段成立（t >= 2.5）的記為「近期知識 recent」：市場結構改變後才出現，失效風險較高。
+     只有第 1 段成立（t >= 2）、後兩段都不賺的記為「已失效 expired」。
   3. 組合：已驗證的知識兩兩組合（AND），用同樣標準再驗一次。
   4. 輸出：knowledge.json（每條知識的證據）＋ 已驗證規則的 XQ 程式片段（.xs）。
 
@@ -56,9 +57,21 @@ def build_sessions(sql_dir: Path) -> pd.DataFrame:
                                      p + "c": g.c.last(), p + "v": g.v.sum(), p + "n": g.o.size()}))
         day = d[(t >= 845) & (t <= 1344)]
         entry = day.groupby("td").nth(1).set_index("td").o.rename("d_e")  # 第 2 根開盤進場
-        out.append(res[0].join(entry).join(res[1], how="left"))
+        # 盤中切點價格（盤中動能知識用）：09:15 時的價格、13:14 時的價格
+        seg = pd.DataFrame({"p0915": day[t[day.index] <= 914].groupby("td").c.last(),
+                            "p1314": day[t[day.index] <= 1313].groupby("td").c.last()})
+        out.append(res[0].join(entry).join(seg).join(res[1], how="left"))
     s = pd.concat(out).sort_index()
     return s[s.d_n >= 200]
+
+
+def load_taifex_daily(csv: Path) -> pd.DataFrame:
+    """期交所日資料（欄位 date,o_D,h_D,l_D,c_D,c_N,contract）轉成與 build_sessions 相同欄位。
+    沒有 1 分 K：日盤進場價用開盤價，沒有成交量與盤中切點（盤中類知識自動跳過）。"""
+    t = pd.read_csv(csv, index_col=0, parse_dates=True).sort_index()
+    s = pd.DataFrame({"d_o": t.o_D, "d_h": t.h_D, "d_l": t.l_D, "d_c": t.c_D, "d_e": t.o_D,
+                      "d_v": np.nan, "n_c": t.get("c_N"), "contract": t.get("contract")}, index=t.index)
+    return s.dropna(subset=["d_o", "d_c"])
 
 
 def features(s: pd.DataFrame, g: pd.DataFrame | None) -> pd.DataFrame:
@@ -68,6 +81,10 @@ def features(s: pd.DataFrame, g: pd.DataFrame | None) -> pd.DataFrame:
     f["gap"] = s.d_o / last_px - 1
     f["ret1"] = s.d_c / prev_close - 1  # 當天日盤報酬（夜盤決策可用）
     f["ret1_prev"] = f.ret1.shift(1)  # 昨天（日盤決策可用）
+    if "p0915" in s:
+        f["first30"] = s.p0915 / s.d_o - 1          # 開盤 30 分鐘報酬
+        f["mid"] = s.p1314 / s.p0915 - 1            # 09:15 → 13:14
+        f["day_to_1314"] = s.p1314 / s.d_o - 1
     f["mom10"] = s.d_c.shift(1) / s.d_c.shift(11) - 1
     f["mom10_today"] = s.d_c / s.d_c.shift(10) - 1
     tr = pd.concat([s.d_h, prev_close], axis=1).max(axis=1) - pd.concat([s.d_l, prev_close], axis=1).min(axis=1)
@@ -103,14 +120,28 @@ def features(s: pd.DataFrame, g: pd.DataFrame | None) -> pd.DataFrame:
 
 def targets(s: pd.DataFrame) -> pd.DataFrame:
     # 用 %報酬（萬分之一）而非點數，2001 年和 2026 年指數差 5 倍，點數不能直接比
+    night = (s.n_c.shift(-1) / s.d_c - 1) * 1e4
+    if "contract" in s:  # 換月日前後合約不同，夜盤報酬不可比
+        night = night.where(s.contract.shift(-1) == s.contract)
     return pd.DataFrame({"day": (s.d_c / s.d_e - 1) * 1e4,                       # 日盤：第 2 根開盤進 → 13:44 收
-                         "night": (s.n_c.shift(-1) / s.d_c - 1) * 1e4}, index=s.index)  # 夜盤：13:44 進 → 隔天 04:59 出
+                         "night": night,  # 夜盤：13:44 進 → 隔天 04:59 出
+                         "last30": (s.d_c / s.p1314 - 1) * 1e4 if "p1314" in s else np.nan}, index=s.index)  # 13:14 進 → 13:44 出  # 夜盤：13:44 進 → 隔天 04:59 出
 
 
 # ---------------------------------------------------------------- 灌入的知識
 # (id, 來源, 適用時段, 條件函式, XQ 條件寫法 或 None=XQ 不易取得)
 def K(f):
     return [
+        ("first30_up", "盤中動能（Gao 等 2018）：開盤 30 分漲", "last30", lambda: f.get("first30", np.nan) > 0, "p915 > dayOpen"),
+        ("first30_dn", "盤中動能：開盤 30 分跌", "last30", lambda: f.get("first30", np.nan) < 0, "p915 < dayOpen"),
+        ("first30_up5", "盤中動能：開盤 30 分大漲 0.5%", "last30", lambda: f.get("first30", np.nan) >= 0.005, "p915 >= dayOpen*1.005"),
+        ("first30_dn5", "盤中動能：開盤 30 分大跌 0.5%", "last30", lambda: f.get("first30", np.nan) <= -0.005, "p915 <= dayOpen*0.995"),
+        ("mid_up", "盤中動能：09:15→13:14 漲", "last30", lambda: f.get("mid", np.nan) > 0, "Close > p915"),
+        ("mid_dn", "盤中動能：09:15→13:14 跌", "last30", lambda: f.get("mid", np.nan) < 0, "Close < p915"),
+        ("day_up1", "盤中動能：開盤到 13:14 漲 1%", "last30", lambda: f.get("day_to_1314", np.nan) >= 0.01, "Close >= dayOpen*1.01"),
+        ("day_dn1", "盤中動能：開盤到 13:14 跌 1%", "last30", lambda: f.get("day_to_1314", np.nan) <= -0.01, "Close <= dayOpen*0.99"),
+        ("gap_dn_05_l", "大跳空低開後尾盤", "last30", lambda: f.gap <= -0.005, "dayOpen <= nightClose*(1-0.005)"),
+        ("gap_up_05_l", "大跳空高開後尾盤", "last30", lambda: f.gap >= 0.005, "dayOpen >= nightClose*(1+0.005)"),
         ("always", "基準", "both", lambda: pd.Series(True, index=f.index), "true"),
         ("gap_dn_05", "研究發現：大跳空低開", "day", lambda: f.gap <= -0.005, "Open <= nightClose*(1-0.005)"),
         ("gap_up_05", "跳空高開（反向對照）", "day", lambda: f.gap >= 0.005, "Open >= nightClose*(1+0.005)"),
@@ -150,7 +181,7 @@ def K(f):
 
 # ---------------------------------------------------------------- 驗證
 def periods(session):
-    if session == "day":
+    if session in ("day", "last30"):
         return [("2001", "2010"), ("2011", "2018"), ("2019", "2026")]
     return [("2017", "2020"), ("2021", "2023"), ("2024", "2026")]
 
@@ -179,8 +210,11 @@ def evaluate(pnl: pd.Series, mask: pd.Series, session: str, min_n=30):
     if recent:
         side, net, t_later = side2, [side2 * s_ - COST_BPS for s_ in seg], t_rec
     weak = all(n.mean() > 0 for n in net[1:]) and not ok and not recent
+    # 失效知識：早期顯著有效（t >= 2），後面兩段都不賺 → 記下來，避免以後再被當成新發現
+    t1 = net[0].mean() / (net[0].std(ddof=1) / np.sqrt(len(net[0]))) if net[0].std() > 0 else 0
+    expired = (not ok) and (not recent) and t1 >= 2 and all(n.mean() <= 0 for n in net[1:])
     return {"side": "long" if side > 0 else "short",
-            "verdict": "verified" if ok else ("recent" if recent else ("weak" if weak else "rejected")),
+            "verdict": "verified" if ok else ("recent" if recent else ("expired" if expired else ("weak" if weak else "rejected"))),
             "t_out": round(float(t_later), 2),
             "periods": [{"range": f"{a}-{b}", "n": int(len(n)), "avg_bps": round(float(n.mean()), 1), "pf": round(float(pf(n)), 2)}
                         for (a, b), n in zip(ps, net)]}
@@ -191,9 +225,11 @@ XS_TEMPLATE = """// PIKA 自動產生：{name}
 // 驗證：{evidence}
 // 使用前請先在 XQ 回測確認；1 分 K、台指期
 input: Lots(1);
-var: nightClose(0), entryBar(0);
-if Time = 150000 then nightClose = 0;
+var: nightClose(0), dayOpen(0), p915(0);
+// K 棒時間慣例（開始或結束時間）需在 XQ 確認
 if Time >= 150000 or Time < 50000 then nightClose = Close;
+if Time = 084500 then dayOpen = Open;
+if Time = 091400 then p915 = Close;
 {body}
 """
 
@@ -202,7 +238,10 @@ def to_xs(name, src, session, side, conds, evidence):
     cond = " and ".join(f"({c})" for c in conds)
     order = "Buy" if side == "long" else "SellShort"
     exit_ = "Sell" if side == "long" else "BuyToCover"
-    if session == "day":
+    if session == "last30":
+        body = (f"if Time = 131400 and Position = 0 and {cond} then {order}(Lots);\n"
+                f"if Time = 134400 and Position <> 0 then {exit_}(Lots);")
+    elif session == "day":
         body = (f"if Time = 084600 and Position = 0 and {cond} then {order}(Lots);\n"
                 f"if Time = 134400 and Position <> 0 then {exit_}(Lots);")
     else:
@@ -215,10 +254,14 @@ def main():
     ap = argparse.ArgumentParser(description="PIKA 知識庫：灌入、驗證、萃取、輸出 XQ")
     ap.add_argument("--sql-dir", type=Path)
     ap.add_argument("--sess", type=Path, help="已彙總的日盤/夜盤 pickle（build_sessions 輸出）")
+    ap.add_argument("--taifex-daily", type=Path, help="期交所日資料 CSV（例如小型電子 TE），取代 1 分 K")
     ap.add_argument("--global", dest="glob", type=Path)
     ap.add_argument("--out-dir", type=Path, default=Path("pika_out"))
     a = ap.parse_args()
-    s = pd.read_pickle(a.sess) if a.sess else build_sessions(a.sql_dir)
+    if a.taifex_daily:
+        s = load_taifex_daily(a.taifex_daily)
+    else:
+        s = pd.read_pickle(a.sess) if a.sess else build_sessions(a.sql_dir)
     g = pd.read_csv(a.glob, index_col=0, parse_dates=True) if a.glob else None
     f = features(s, g)
     y = targets(s)
@@ -227,6 +270,8 @@ def main():
     base = []
     for kid, src, sess, fn, xs in K(f):
         for se in (["day", "night"] if sess == "both" else [sess]):
+            if se not in y or y[se].isna().all():
+                continue
             r = evaluate(y[se], fn(), se)
             if r:
                 base.append({"id": f"{kid}@{se}", "src": src, "session": se, "xs": [xs] if xs else None, "mask": fn(), **r})
@@ -254,6 +299,9 @@ def main():
             name = b["id"].replace(" & ", "__").replace("@", "_")
             (a.out_dir / f"pika_{name}.xs").write_text(to_xs(b["id"], b["src"], b["session"], b["side"], b["xs"], ev), encoding="utf-8")
             n_xs += 1
+    exp = [b["id"] for b in allk if b["verdict"] == "expired"]
+    if exp:
+        print("已失效的知識（早期有效、近年無效）：", ", ".join(exp))
     print(f"測試 {ntest} 條，已驗證 {len(ver)} 條（輸出 XQ {n_xs} 支），隨機情況下預期誤判約 {ntest*0.025*0.25:.1f} 條")
     for b in ver[:25]:
         print(f"  {b['id']:38s} {b['side']:5s} {b['verdict']:8s} t={b['t_out']:5.2f} " + " | ".join(f"{p['n']}筆 {p['avg_bps']:+.1f}" for p in b["periods"]) + ("" if b["xs"] else "  (XQ需另寫)"))
